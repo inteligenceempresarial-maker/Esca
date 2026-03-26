@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Scanner PRO Total</title>
+
+<script src="https://unpkg.com/@zxing/library@latest/umd/index.min.js"></script>
+
+<style>
+body{
+  margin:0;
+  background:#000;
+  color:#0ff;
+  text-align:center;
+  font-family:Arial;
+}
+
+#container{
+  position:relative;
+  max-width:640px;
+  margin:auto;
+}
+
+video{
+  width:100%;
+}
+
+#overlay{
+  position:absolute;
+  top:50%;
+  left:50%;
+  transform:translate(-50%,-50%);
+  width:75%;
+  height:220px;
+  border:3px solid #0f0;
+  box-shadow:0 0 0 9999px rgba(0,0,0,.7);
+}
+
+#tracker{
+  position:absolute;
+  border:3px solid red;
+  display:none;
+}
+
+#focusRing{
+  position:absolute;
+  width:80px;
+  height:80px;
+  border:2px solid yellow;
+  border-radius:50%;
+  margin:-40px 0 0 -40px;
+  display:none;
+  pointer-events:none;
+}
+
+.controls{
+  margin-top:8px;
+}
+
+button{
+  padding:8px 10px;
+  margin:4px;
+  font-size:15px;
+}
+
+select{
+  padding:10px;
+  margin:10px 0;
+  font-size:16px;
+  background:#111;
+  color:#0ff;
+  border:2px solid #0ff;
+  border-radius:8px;
+  width:90%;
+  max-width:400px;
+}
+</style>
+</head>
+<body>
+
+<h3>📷 Scanner PRO Total</h3>
+
+<!-- Desplegable de cámaras -->
+<select id="cameraSelect" onchange="switchCamera()">
+  <option value="">Cargando cámaras...</option>
+</select>
+
+<div id="container">
+  <video id="video" autoplay playsinline></video>
+  <div id="overlay"></div>
+  <div id="tracker"></div>
+  <div id="focusRing"></div>
+</div>
+
+<div class="controls">
+  <button onclick="setZoom(1)">1x</button>
+  <button onclick="setZoom(2)">2x</button>
+  <button onclick="setZoom(3)">3x</button>
+  <button onclick="toggleTorch()">💡 Linterna</button>
+</div>
+
+<div id="result">Inicializando cámara...</div>
+
+<script>
+
+let stream;
+let track;
+let reader;
+let torchOn = false;
+let currentDeviceId = null;
+
+async function loadCameras() {
+  const select = document.getElementById('cameraSelect');
+  select.innerHTML = '<option value="">Cargando cámaras...</option>';
+
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const videoDevices = devices.filter(d => d.kind === 'videoinput');
+
+    select.innerHTML = '';
+
+    videoDevices.forEach((device, index) => {
+      const option = document.createElement('option');
+      option.value = device.deviceId;
+      
+      let label = device.label || `Cámara ${index + 1}`;
+      if (label.toLowerCase().includes('back') || label.toLowerCase().includes('rear') || label.toLowerCase().includes('trasera')) {
+        label = "📷 Trasera Principal - " + label;
+      } else if (label.toLowerCase().includes('front') || label.toLowerCase().includes('selfie')) {
+        label = "📸 Frontal - " + label;
+      }
+      
+      option.textContent = label;
+      select.appendChild(option);
+    });
+
+    // Seleccionar automáticamente la primera cámara trasera
+    const backCamera = Array.from(select.options).find(opt => 
+      opt.textContent.toLowerCase().includes('trasera') || 
+      opt.textContent.toLowerCase().includes('back')
+    );
+
+    if (backCamera) {
+      select.value = backCamera.value;
+    }
+
+    // Iniciar con la cámara seleccionada
+    start();
+
+  } catch (err) {
+    select.innerHTML = '<option value="">Error al cargar cámaras</option>';
+    console.error(err);
+    start(); // Iniciar igual con default
+  }
+}
+
+async function start(deviceId = null) {
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+  }
+
+  document.getElementById('result').innerHTML = "Iniciando cámara...";
+
+  try {
+    const constraints = {
+      video: {
+        deviceId: deviceId ? { exact: deviceId } : undefined,
+        facingMode: deviceId ? undefined : "environment",
+        width: { ideal: 1920 },
+        height: { ideal: 1080 }
+      }
+    };
+
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    const video = document.getElementById('video');
+    video.srcObject = stream;
+    track = stream.getVideoTracks()[0];
+    currentDeviceId = track.getSettings().deviceId;
+
+    // Enfoque continuo
+    const caps = track.getCapabilities();
+    if (caps.focusMode) {
+      await track.applyConstraints({
+        advanced: [{ focusMode: "continuous" }]
+      });
+    }
+
+    reader = new ZXing.BrowserMultiFormatReader();
+
+    reader.decodeFromVideoDevice(null, video, (res, err) => {
+      if (res) {
+        result.innerHTML = "<span style='color:#0f0'>✔ " + res.text + "</span>";
+
+        beep();
+        drawTracker(res.resultPoints);
+        autoZoom(res.resultPoints);
+
+        if (window.opener) {
+          window.opener.postMessage({ type: "barcode-scanned", code: res.text }, "*");
+        }
+      }
+    });
+
+    document.getElementById('result').innerHTML = "📷 Escaneando...";
+
+  } catch (err) {
+    document.getElementById('result').innerHTML = "❌ Error: " + err.message;
+    console.error(err);
+  }
+}
+
+async function switchCamera() {
+  const select = document.getElementById('cameraSelect');
+  const newDeviceId = select.value;
+  if (newDeviceId) {
+    await start(newDeviceId);
+  }
+}
+
+// ==================== ZOOM ====================
+function setZoom(z) {
+  if (!track) return;
+  const caps = track.getCapabilities();
+  if (caps.zoom) {
+    track.applyConstraints({ advanced: [{ zoom: z }] });
+  }
+}
+
+function autoZoom(points) {
+  if (!points || !track) return;
+  const xs = points.map(p => p.x);
+  const size = Math.max(...xs) - Math.min(...xs);
+  if (size < 100) setZoom(2);
+}
+
+// ==================== TRACKER ====================
+function drawTracker(points) {
+  if (!points) return;
+  const xs = points.map(p => p.x);
+  const ys = points.map(p => p.y);
+
+  const minX = Math.min(...xs);
+  const minY = Math.min(...ys);
+  const maxX = Math.max(...xs);
+  const maxY = Math.max(...ys);
+
+  const scaleX = video.clientWidth / video.videoWidth;
+  const scaleY = video.clientHeight / video.videoHeight;
+
+  tracker.style.display = "block";
+  tracker.style.left = (minX * scaleX) + "px";
+  tracker.style.top = (minY * scaleY) + "px";
+  tracker.style.width = ((maxX - minX) * scaleX) + "px";
+  tracker.style.height = ((maxY - minY) * scaleY) + "px";
+}
+
+// ==================== TAP FOCUS ====================
+video.addEventListener("click", async (e) => {
+  if (!track) return;
+  const rect = video.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / rect.width;
+  const y = (e.clientY - rect.top) / rect.height;
+
+  showFocusRing(e.clientX - rect.left, e.clientY - rect.top);
+
+  const caps = track.getCapabilities();
+  if (caps.pointsOfInterest) {
+    await track.applyConstraints({
+      advanced: [{ focusMode: "manual", pointsOfInterest: [{ x, y }] }]
+    });
+  }
+});
+
+function showFocusRing(x, y) {
+  focusRing.style.left = x + "px";
+  focusRing.style.top = y + "px";
+  focusRing.style.display = "block";
+  setTimeout(() => focusRing.style.display = "none", 500);
+}
+
+// ==================== TORCH ====================
+function toggleTorch() {
+  if (!track) return;
+  const caps = track.getCapabilities();
+  if (!caps.torch) return;
+
+  torchOn = !torchOn;
+  track.applyConstraints({ advanced: [{ torch: torchOn }] });
+}
+
+// ==================== SONIDO ====================
+function beep() {
+  new Audio("https://freesound.org/data/previews/66/66930_931655-lq.mp3")
+    .play().catch(() => {});
+}
+
+// ==================== INICIO ====================
+window.onload = loadCameras;
+
+</script>
+</body>
+</html>
